@@ -1,3 +1,6 @@
+# MiniMind预训练脚本
+# 使用因果语言建模（CLM）进行预训练，支持单机多卡DDP分布式训练
+
 import os
 import sys
 __package__ = "trainer"
@@ -21,45 +24,88 @@ warnings.filterwarnings('ignore')
 
 
 def Logger(content):
+    """
+    分布式训练日志输出函数
+    只在主进程（rank 0）输出日志，避免重复输出
+
+    Args:
+        content: 要输出的内容
+    """
     if not ddp or dist.get_rank() == 0:
         print(content)
 
 
 def get_lr(current_step, total_steps, lr):
+    """
+    余弦退火学习率调度
+
+    使用余弦退火策略逐步降低学习率，有助于模型收敛
+    公式：lr = lr/10 + 0.5*lr*(1 + cos(π*current_step/total_steps))
+
+    Args:
+        current_step: 当前训练步数
+        total_steps: 总训练步数
+        lr: 初始学习率
+
+    Returns:
+        当前步的学习率
+    """
     return lr / 10 + 0.5 * lr * (1 + math.cos(math.pi * current_step / total_steps))
 
 
 def train_epoch(epoch, wandb):
+    """
+    训练一个epoch
+
+    Args:
+        epoch: 当前epoch编号
+        wandb: Weights & Biases日志记录器（可选）
+    """
+    # 交叉熵损失函数，不进行reduction以便应用损失掩码
     loss_fct = nn.CrossEntropyLoss(reduction='none')
     start_time = time.time()
+
     for step, (X, Y, loss_mask) in enumerate(train_loader):
+        # 将数据移到指定设备
         X = X.to(args.device)
         Y = Y.to(args.device)
         loss_mask = loss_mask.to(args.device)
 
+        # 计算当前步的学习率（余弦退火）
         lr = get_lr(epoch * iter_per_epoch + step, args.epochs * iter_per_epoch, args.learning_rate)
         for param_group in optimizer.param_groups:
             param_group['lr'] = lr
 
+        # 前向传播（使用混合精度训练上下文）
         with ctx:
             res = model(X)
+            # 计算交叉熵损失
             loss = loss_fct(
                 res.logits.view(-1, res.logits.size(-1)),
                 Y.view(-1)
             ).view(Y.size())
+            # 应用损失掩码（只计算非padding位置的损失）
             loss = (loss * loss_mask).sum() / loss_mask.sum()
+            # 添加MoE辅助损失（如果使用MoE）
             loss += res.aux_loss
+            # 梯度累积
             loss = loss / args.accumulation_steps
 
+        # 反向传播（使用混合精度缩放）
         scaler.scale(loss).backward()
 
+        # 梯度累积达到指定步数后进行优化器更新
         if (step + 1) % args.accumulation_steps == 0:
+            # 取消混合精度缩放
             scaler.unscale_(optimizer)
+            # 梯度裁剪，防止梯度爆炸
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
 
+            # 优化器步进
             scaler.step(optimizer)
             scaler.update()
 
+            # 清空梯度
             optimizer.zero_grad(set_to_none=True)
 
         if step % args.log_interval == 0:
@@ -95,8 +141,21 @@ def train_epoch(epoch, wandb):
 
 
 def init_model(lm_config):
+    """
+    初始化模型和分词器
+
+    Args:
+        lm_config: 模型配置对象
+
+    Returns:
+        model: 初始化的模型
+        tokenizer: 分词器
+    """
+    # 加载分词器
     tokenizer = AutoTokenizer.from_pretrained('../model/')
+    # 创建模型并移到指定设备
     model = MiniMindForCausalLM(lm_config).to(args.device)
+    # 打印模型参数量
     Logger(f'LLM可训练总参数量：{sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6:.3f} 百万')
     return model, tokenizer
 

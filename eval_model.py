@@ -1,7 +1,11 @@
+# MiniMind模型评估和推理脚本
+# 支持多种模型加载方式和推理模式
+
 import argparse
 import random
 import warnings
 import numpy as np
+import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM, TextStreamer
 from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
 from model.model_lora import *
@@ -10,12 +14,30 @@ warnings.filterwarnings('ignore')
 
 
 def init_model(args):
+    """
+    初始化模型和分词器
+
+    支持两种加载方式：
+    1. load=0: 从PyTorch权重文件加载原生MiniMind模型
+    2. load=1: 从Hugging Face transformers格式加载
+
+    Args:
+        args: 命令行参数
+
+    Returns:
+        model: 加载的模型（eval模式）
+        tokenizer: 分词器
+    """
     tokenizer = AutoTokenizer.from_pretrained('./model/')
+
     if args.load == 0:
+        # 从PyTorch权重文件加载
         moe_path = '_moe' if args.use_moe else ''
+        # 模型模式映射
         modes = {0: 'pretrain', 1: 'full_sft', 2: 'rlhf', 3: 'reason', 4: 'ppo_actor', 5: 'grpo'}
         ckp = f'./{args.out_dir}/{modes[args.model_mode]}_{args.hidden_size}{moe_path}.pth'
 
+        # 创建模型配置
         model = MiniMindForCausalLM(MiniMindConfig(
             hidden_size=args.hidden_size,
             num_hidden_layers=args.num_hidden_layers,
@@ -23,20 +45,34 @@ def init_model(args):
             inference_rope_scaling=args.inference_rope_scaling
         ))
 
+        # 加载权重
         model.load_state_dict(torch.load(ckp, map_location=args.device), strict=True)
 
+        # 如果指定了LoRA权重，加载LoRA模块
         if args.lora_name != 'None':
             apply_lora(model)
             load_lora(model, f'./{args.out_dir}/lora/{args.lora_name}_{args.hidden_size}.pth')
     else:
+        # 从Hugging Face transformers格式加载
         transformers_model_path = './MiniMind/MiniMind2'
         tokenizer = AutoTokenizer.from_pretrained(transformers_model_path)
         model = AutoModelForCausalLM.from_pretrained(transformers_model_path, trust_remote_code=True)
+
+    # 打印模型参数量
     print(f'MiniMind模型参数量: {sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6:.2f}M(illion)')
     return model.eval().to(args.device), tokenizer
 
 
 def get_prompt_datas(args):
+    """
+    根据模型模式获取测试提示词
+
+    Args:
+        args: 命令行参数
+
+    Returns:
+        prompt_datas: 测试提示词列表
+    """
     if args.model_mode == 0:
         # pretrain模型的接龙能力（无法对话）
         prompt_datas = [
@@ -88,22 +124,36 @@ def get_prompt_datas(args):
 
 # 设置可复现的随机种子
 def setup_seed(seed):
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
+    """
+    设置所有随机数生成器的种子，确保结果可复现
+
+    Args:
+        seed: 随机种子值
+    """
+    random.seed(seed)  # Python随机数
+    np.random.seed(seed)  # NumPy随机数
+    torch.manual_seed(seed)  # PyTorch CPU随机数
+    torch.cuda.manual_seed(seed)  # PyTorch GPU随机数（单GPU）
+    torch.cuda.manual_seed_all(seed)  # PyTorch GPU随机数（多GPU）
+    torch.backends.cudnn.deterministic = True  # 使用确定性算法
+    torch.backends.cudnn.benchmark = False  # 禁用自动优化
 
 
 def main():
+    """
+    主函数：加载模型并进行交互式推理
+
+    支持两种模式：
+    1. 自动测试模式：使用预定义的测试提示词
+    2. 手动输入模式：用户输入提示词进行交互
+    """
+    # 创建命令行参数解析器
     parser = argparse.ArgumentParser(description="Chat with MiniMind")
-    parser.add_argument('--lora_name', default='None', type=str)
-    parser.add_argument('--out_dir', default='out', type=str)
-    parser.add_argument('--temperature', default=0.85, type=float)
-    parser.add_argument('--top_p', default=0.85, type=float)
-    parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu', type=str)
+    parser.add_argument('--lora_name', default='None', type=str, help='LoRA微调模型名称')
+    parser.add_argument('--out_dir', default='out', type=str, help='模型输出目录')
+    parser.add_argument('--temperature', default=0.85, type=float, help='生成温度（控制随机性）')
+    parser.add_argument('--top_p', default=0.85, type=float, help='核采样参数')
+    parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu', type=str, help='计算设备')
     # 此处max_seq_len（最大输出长度）并不意味模型具有对应的长文本的性能，仅防止QA出现被截断的问题
     # MiniMind2-moe (145M)：(hidden_size=640, num_hidden_layers=8, use_moe=True)
     # MiniMind2-Small (26M)：(hidden_size=512, num_hidden_layers=8)

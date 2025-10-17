@@ -1,3 +1,7 @@
+# MiniMind LoRA微调脚本
+# 使用LoRA（Low-Rank Adaptation）进行参数高效的微调
+# 相比全参数微调，LoRA只需要训练少量参数，大大降低显存占用和训练时间
+
 import os
 import sys
 
@@ -21,18 +25,44 @@ from model.model_lora import load_lora, save_lora, apply_lora
 warnings.filterwarnings('ignore')
 
 
-# Logger function
 def Logger(content):
+    """
+    分布式训练日志输出函数
+    只在主进程输出日志
+    """
     if not ddp or dist.get_rank() == 0:
         print(content)
 
 
 def get_lr(current_step, total_steps, lr):
+    """
+    余弦退火学习率调度
+
+    Args:
+        current_step: 当前训练步数
+        total_steps: 总训练步数
+        lr: 初始学习率
+
+    Returns:
+        当前步的学习率
+    """
     return lr / 10 + 0.5 * lr * (1 + math.cos(math.pi * current_step / total_steps))
 
 
-# 代码和full_sft「几乎」一致
 def train_epoch(epoch, wandb):
+    """
+    训练一个epoch
+
+    注意：LoRA训练的流程与全参数SFT训练基本相同
+    主要区别在于：
+    1. 模型中的线性层被添加了LoRA模块
+    2. 只有LoRA参数被更新，原始权重保持冻结
+    3. 前向传播时，输出 = 原始输出 + LoRA输出
+
+    Args:
+        epoch: 当前epoch编号
+        wandb: Weights & Biases日志记录器（可选）
+    """
     loss_fct = nn.CrossEntropyLoss(reduction='none')
     start_time = time.time()
     for step, (X, Y, loss_mask) in enumerate(train_loader):

@@ -1,3 +1,7 @@
+# MiniMind Web演示界面
+# 基于Streamlit框架，提供交互式的聊天界面
+# 支持本地模型和API两种加载方式
+
 import random
 import re
 from threading import Thread
@@ -6,6 +10,7 @@ import torch
 import numpy as np
 import streamlit as st
 
+# 配置Streamlit页面
 st.set_page_config(page_title="MiniMind", initial_sidebar_state="collapsed")
 
 st.markdown("""
@@ -64,16 +69,30 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-system_prompt = []
-device = "cuda" if torch.cuda.is_available() else "cpu"
+# 全局变量
+system_prompt = []  # 系统提示词
+device = "cuda" if torch.cuda.is_available() else "cpu"  # 计算设备
 
 
 def process_assistant_content(content):
+    """
+    处理助手的回复内容
+
+    对于推理模型（R1），将<think>标签中的推理过程转换为可折叠的HTML元素
+
+    Args:
+        content: 原始回复内容
+
+    Returns:
+        处理后的回复内容
+    """
+    # 如果不是推理模型，直接返回原始内容
     if model_source == "API" and 'R1' not in api_model_name:
         return content
     if model_source != "API" and 'R1' not in MODEL_PATHS[selected_model][1]:
         return content
 
+    # 将推理过程转换为可折叠的HTML元素
     if '<think>' in content and '</think>' in content:
         content = re.sub(r'(<think>)(.*?)(</think>)',
                          r'<details style="font-style: italic; background: rgba(222, 222, 222, 0.5); padding: 10px; border-radius: 10px;"><summary style="font-weight:bold;">推理内容（展开）</summary>\2</details>',

@@ -1,3 +1,7 @@
+# MiniMind DPO（Direct Preference Optimization）训练脚本
+# DPO是一种无需显式奖励模型的RLHF方法
+# 直接优化模型使其偏好chosen回答而不是rejected回答
+
 import os
 import sys
 __package__ = "trainer"
@@ -22,40 +26,93 @@ warnings.filterwarnings('ignore')
 
 
 def Logger(content):
+    """
+    分布式训练日志输出函数
+    只在主进程输出日志
+    """
     if not ddp or dist.get_rank() == 0:
         print(content)
 
 
 def get_lr(current_step, total_steps, lr):
+    """
+    余弦退火学习率调度
+
+    Args:
+        current_step: 当前训练步数
+        total_steps: 总训练步数
+        lr: 初始学习率
+
+    Returns:
+        当前步的学习率
+    """
     return lr / 10 + 0.5 * lr * (1 + math.cos(math.pi * current_step / total_steps))
 
 
 def logits_to_probs(logits, labels):
-    # logits shape: (batch_size, seq_len, vocab_size)
-    # labels shape: (batch_size, seq_len)
-    # probs shape: (batch_size, seq_len)
+    """
+    将logits转换为对数概率
+
+    Args:
+        logits: 模型输出的logits，shape: (batch_size, seq_len, vocab_size)
+        labels: 目标token索引，shape: (batch_size, seq_len)
+
+    Returns:
+        对数概率，shape: (batch_size, seq_len)
+    """
+    # 计算log_softmax
     log_probs = F.log_softmax(logits, dim=2)
+    # 收集对应label的对数概率
     probs = torch.gather(log_probs, dim=2, index=labels.unsqueeze(2)).squeeze(-1)
     return probs
 
 
 def dpo_loss(ref_probs, probs, mask, beta):
-    # ref_probs 和 probs 都是 shape: (batch_size, seq_len)
-    # https://github.com/jingyaogong/minimind/issues/298
+    """
+    计算DPO损失函数
+
+    DPO损失公式：
+    L = -log(σ(β * (log π(y_c|x) - log π(y_r|x) - log π_ref(y_c|x) + log π_ref(y_r|x))))
+
+    其中：
+    - π: 当前策略模型
+    - π_ref: 参考模型（通常是SFT模型）
+    - y_c: chosen回答
+    - y_r: rejected回答
+    - β: 温度参数，控制DPO的强度
+
+    Args:
+        ref_probs: 参考模型的对数概率，shape: (batch_size, seq_len)
+        probs: 当前模型的对数概率，shape: (batch_size, seq_len)
+        mask: 有效token掩码，shape: (batch_size, seq_len)
+        beta: 温度参数
+
+    Returns:
+        DPO损失值
+    """
+    # 计算序列长度（非padding token数）
     seq_lengths = mask.sum(dim=1, keepdim=True)  # (batch_size, 1)
+
+    # 计算平均对数概率（只考虑有效token）
     ref_probs = (ref_probs * mask).sum(dim=1) / seq_lengths.squeeze()
     probs = (probs * mask).sum(dim=1) / seq_lengths.squeeze()
 
-    # 将 chosen 和 rejected 数据分开
+    # 将chosen和rejected数据分开
+    # 数据格式：[chosen_1, chosen_2, ..., rejected_1, rejected_2, ...]
     batch_size = ref_probs.shape[0]
     chosen_ref_probs = ref_probs[:batch_size // 2]
     reject_ref_probs = ref_probs[batch_size // 2:]
     chosen_probs = probs[:batch_size // 2]
     reject_probs = probs[batch_size // 2:]
 
-    pi_logratios = chosen_probs - reject_probs
-    ref_logratios = chosen_ref_probs - reject_ref_probs
+    # 计算对数比率
+    pi_logratios = chosen_probs - reject_probs  # 当前模型的对数比率
+    ref_logratios = chosen_ref_probs - reject_ref_probs  # 参考模型的对数比率
+
+    # DPO logits
     logits = pi_logratios - ref_logratios
+
+    # DPO损失
     loss = -F.logsigmoid(beta * logits)
     return loss.mean()
 

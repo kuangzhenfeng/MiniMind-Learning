@@ -92,28 +92,51 @@ from transformers import PreTrainedModel, GenerationMixin, PretrainedConfig
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 
+# RMSNorm（Root Mean Square Layer Normalization）层
+# 相比于LayerNorm，RMSNorm计算更高效，只需要计算均方根而不需要计算方差
 class RMSNorm(torch.nn.Module):
     def __init__(self, dim: int, eps: float = 1e-5):
         super().__init__()
-        self.eps = eps
-        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps  # 防止除以0的小常数
+        self.weight = nn.Parameter(torch.ones(dim))  # 可学习的缩放参数
 
     def _norm(self, x):
+        # 计算RMSNorm: x / sqrt(mean(x^2) + eps)
         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
 
     def forward(self, x):
+        # 应用RMSNorm并乘以可学习的权重
         return self.weight * self._norm(x.float()).type_as(x)
 
 
+# 预计算RoPE（Rotary Position Embedding）的cos和sin值
+# RoPE是一种相对位置编码方法，通过旋转矩阵来编码位置信息
 def precompute_freqs_cis(dim: int, end: int = int(32 * 1024), rope_base: float = 1e6,
                          rope_scaling: Optional[dict] = None):
+    """
+    预计算旋转位置编码的频率和对应的cos/sin值
+
+    Args:
+        dim: 每个注意力头的维度
+        end: 最大序列长度
+        rope_base: RoPE的基数（通常为1e6）
+        rope_scaling: 位置外推的缩放配置（用于支持更长的序列）
+
+    Returns:
+        freqs_cos: 预计算的cos值
+        freqs_sin: 预计算的sin值
+    """
+    # 计算基础频率：1 / (rope_base^(2i/d))，其中i从0到d/2
     freqs = 1.0 / (rope_base ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim))
+
+    # 如果启用位置外推（YaRN方法），对频率进行缩放
     if rope_scaling is not None:
         orig_max, factor, beta_fast, beta_slow = (
             rope_scaling.get("original_max_position_embeddings", 2048), rope_scaling.get("factor", 4),
             rope_scaling.get("beta_fast", 4.0), rope_scaling.get("beta_slow", 1.0)
         )
         if end / orig_max > 1.0:
+            # 计算需要缩放的维度
             corr_dim = next((i for i in range(dim // 2) if 2 * math.pi / freqs[i] > orig_max), dim // 2)
             power = torch.arange(0, dim // 2, device=freqs.device).float() / max(dim // 2 - 1, 1)
             beta = beta_slow + (beta_fast - beta_slow) * power
@@ -121,50 +144,96 @@ def precompute_freqs_cis(dim: int, end: int = int(32 * 1024), rope_base: float =
             scale = torch.where(torch.arange(dim // 2, device=freqs.device) < corr_dim, (beta * factor - beta + 1) / (beta * factor), 1.0 / factor)
             freqs = freqs * scale
 
+    # 为每个位置计算频率
     t = torch.arange(end, device=freqs.device)
     freqs = torch.outer(t, freqs).float()
+    # 复制cos和sin值以匹配完整维度
     freqs_cos = torch.cat([torch.cos(freqs), torch.cos(freqs)], dim=-1)
     freqs_sin = torch.cat([torch.sin(freqs), torch.sin(freqs)], dim=-1)
     return freqs_cos, freqs_sin
 
 
+# 应用旋转位置编码到查询和键向量
 def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
+    """
+    应用RoPE（旋转位置编码）到Q和K向量
+
+    Args:
+        q: 查询向量 (batch_size, seq_len, num_heads, head_dim)
+        k: 键向量 (batch_size, seq_len, num_heads, head_dim)
+        cos: 预计算的cos值
+        sin: 预计算的sin值
+        position_ids: 位置索引（未使用）
+        unsqueeze_dim: 用于扩展维度的位置
+
+    Returns:
+        q_embed: 应用RoPE后的查询向量
+        k_embed: 应用RoPE后的键向量
+    """
     def rotate_half(x):
+        # 将向量分成两半并交换，用于旋转计算
         return torch.cat((-x[..., x.shape[-1] // 2:], x[..., : x.shape[-1] // 2]), dim=-1)
 
+    # 应用旋转变换：x' = x*cos + rotate_half(x)*sin
     q_embed = (q * cos.unsqueeze(unsqueeze_dim)) + (rotate_half(q) * sin.unsqueeze(unsqueeze_dim))
     k_embed = (k * cos.unsqueeze(unsqueeze_dim)) + (rotate_half(k) * sin.unsqueeze(unsqueeze_dim))
     return q_embed, k_embed
 
 
+# 重复键值对以匹配查询头数（用于GQA - Grouped Query Attention）
 def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
-    """torch.repeat_interleave(x, dim=2, repeats=n_rep)"""
+    """
+    重复键值对以匹配查询头数
+    在GQA中，键值头数少于查询头数，需要重复来匹配
+
+    Args:
+        x: 输入张量 (batch_size, seq_len, num_kv_heads, head_dim)
+        n_rep: 重复次数
+
+    Returns:
+        重复后的张量 (batch_size, seq_len, num_kv_heads * n_rep, head_dim)
+    """
     bs, slen, num_key_value_heads, head_dim = x.shape
     if n_rep == 1:
         return x
+    # 扩展并重塑张量以重复键值对
     return (
         x[:, :, :, None, :].expand(bs, slen, num_key_value_heads, n_rep, head_dim).reshape(bs, slen, num_key_value_heads * n_rep, head_dim)
     )
 
 
+# 多头注意力机制（支持GQA - Grouped Query Attention）
 class Attention(nn.Module):
+    """
+    多头自注意力层，支持：
+    - 标准多头注意力（MHA）
+    - 分组查询注意力（GQA）
+    - Flash Attention加速（PyTorch >= 2.0）
+    - KV缓存用于推理加速
+    """
     def __init__(self, args: MiniMindConfig):
         super().__init__()
+        # 设置键值头数（支持GQA，可以少于查询头数）
         self.num_key_value_heads = args.num_attention_heads if args.num_key_value_heads is None else args.num_key_value_heads
         assert args.num_attention_heads % self.num_key_value_heads == 0
-        self.n_local_heads = args.num_attention_heads
-        self.n_local_kv_heads = self.num_key_value_heads
-        self.n_rep = self.n_local_heads // self.n_local_kv_heads
-        self.head_dim = args.hidden_size // args.num_attention_heads
+        self.n_local_heads = args.num_attention_heads  # 查询头数
+        self.n_local_kv_heads = self.num_key_value_heads  # 键值头数
+        self.n_rep = self.n_local_heads // self.n_local_kv_heads  # 重复因子
+        self.head_dim = args.hidden_size // args.num_attention_heads  # 每个头的维度
+
+        # 线性投影层（无偏置以减少参数）
         self.q_proj = nn.Linear(args.hidden_size, args.num_attention_heads * self.head_dim, bias=False)
         self.k_proj = nn.Linear(args.hidden_size, self.num_key_value_heads * self.head_dim, bias=False)
         self.v_proj = nn.Linear(args.hidden_size, self.num_key_value_heads * self.head_dim, bias=False)
         self.o_proj = nn.Linear(args.num_attention_heads * self.head_dim, args.hidden_size, bias=False)
+
+        # Dropout层
         self.attn_dropout = nn.Dropout(args.dropout)
         self.resid_dropout = nn.Dropout(args.dropout)
         self.dropout = args.dropout
+
+        # 检查是否支持Flash Attention（更快的注意力实现）
         self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention') and args.flash_attn
-        # print("WARNING: using slow attention. Flash Attention requires PyTorch >= 2.0")
 
     def forward(self,
                 x: torch.Tensor,
@@ -222,39 +291,62 @@ class Attention(nn.Module):
         return output, past_kv
 
 
+# 前馈网络（FFN）- 使用SwiGLU激活函数
 class FeedForward(nn.Module):
+    """
+    前馈网络层，使用SwiGLU激活函数：
+    FFN(x) = (gate_proj(x) * activation) * up_proj(x) -> down_proj
+    这种设计相比传统FFN更高效
+    """
     def __init__(self, config: MiniMindConfig):
         super().__init__()
+        # 计算中间层大小（如果未指定）
         if config.intermediate_size is None:
+            # 使用8/3倍的隐藏大小作为中间大小（Chinchilla最优比例）
             intermediate_size = int(config.hidden_size * 8 / 3)
+            # 对齐到64的倍数以提高计算效率
             config.intermediate_size = 64 * ((intermediate_size + 64 - 1) // 64)
-        self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
-        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
-        self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
+
+        # 定义三个线性层
+        self.gate_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)  # 门控投影
+        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)  # 降维投影
+        self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)  # 升维投影
         self.dropout = nn.Dropout(config.dropout)
-        self.act_fn = ACT2FN[config.hidden_act]
+        self.act_fn = ACT2FN[config.hidden_act]  # 激活函数（通常为SiLU）
 
     def forward(self, x):
+        # SwiGLU: (gate_proj(x) * activation) * up_proj(x) -> down_proj
         return self.dropout(self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x)))
 
 
+# 混合专家（MoE）的门控机制
 class MoEGate(nn.Module):
+    """
+    MoE门控网络，用于选择哪些专家处理每个token
+
+    特点：
+    - 支持top-k专家选择
+    - 支持辅助损失以平衡专家负载
+    - 支持序列级别和token级别的负载平衡
+    """
     def __init__(self, config: MiniMindConfig):
         super().__init__()
         self.config = config
-        self.top_k = config.num_experts_per_tok
-        self.n_routed_experts = config.n_routed_experts
+        self.top_k = config.num_experts_per_tok  # 每个token选择的专家数
+        self.n_routed_experts = config.n_routed_experts  # 总专家数
 
-        self.scoring_func = config.scoring_func
-        self.alpha = config.aux_loss_alpha
-        self.seq_aux = config.seq_aux
+        self.scoring_func = config.scoring_func  # 评分函数（通常为softmax）
+        self.alpha = config.aux_loss_alpha  # 辅助损失的权重
+        self.seq_aux = config.seq_aux  # 是否使用序列级别的辅助损失
 
-        self.norm_topk_prob = config.norm_topk_prob
+        self.norm_topk_prob = config.norm_topk_prob  # 是否标准化top-k概率
         self.gating_dim = config.hidden_size
+        # 门控权重矩阵：(num_experts, hidden_size)
         self.weight = nn.Parameter(torch.empty((self.n_routed_experts, self.gating_dim)))
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
+        # 使用Kaiming均匀初始化权重
         init.kaiming_uniform_(self.weight, a=math.sqrt(5))
 
     def forward(self, hidden_states):

@@ -1,3 +1,6 @@
+# MiniMind OpenAI API兼容服务
+# 提供与OpenAI API兼容的聊天接口，支持流式输出
+
 import argparse
 import json
 import os
@@ -21,11 +24,23 @@ from model.model_lora import apply_lora, load_lora
 
 warnings.filterwarnings('ignore')
 
+# 创建FastAPI应用
 app = FastAPI()
 
 
 def init_model(args):
+    """
+    初始化模型和分词器
+
+    Args:
+        args: 命令行参数
+
+    Returns:
+        model: 加载的模型（eval模式）
+        tokenizer: 分词器
+    """
     if args.load == 0:
+        # 从PyTorch权重文件加载
         tokenizer = AutoTokenizer.from_pretrained('../model/')
         moe_path = '_moe' if args.use_moe else ''
         modes = {0: 'pretrain', 1: 'full_sft', 2: 'rlhf', 3: 'reason'}
@@ -37,37 +52,63 @@ def init_model(args):
             use_moe=args.use_moe
         ))
         model.load_state_dict(torch.load(ckp, map_location=device), strict=True)
+        # 加载LoRA权重（如果指定）
         if args.lora_name != 'None':
             apply_lora(model)
             load_lora(model, f'../{args.out_dir}/{args.lora_name}_{args.hidden_size}.pth')
     else:
+        # 从Hugging Face transformers格式加载
         model_path = '../MiniMind2'
         model = AutoModelForCausalLM.from_pretrained(model_path, trust_remote_code=True)
         tokenizer = AutoTokenizer.from_pretrained(model_path)
+
     print(f'MiniMind模型参数量: {sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6:.2f}M(illion)')
     return model.eval().to(device), tokenizer
 
 
+# 聊天请求数据模型（与OpenAI API兼容）
 class ChatRequest(BaseModel):
-    model: str
-    messages: list
-    temperature: float = 0.7
-    top_p: float = 0.92
-    max_tokens: int = 8192
-    stream: bool = False
-    tools: list = []
+    """
+    聊天请求的数据模型
+
+    与OpenAI Chat Completion API兼容
+    """
+    model: str  # 模型名称
+    messages: list  # 对话消息列表
+    temperature: float = 0.7  # 生成温度（控制随机性）
+    top_p: float = 0.92  # 核采样参数
+    max_tokens: int = 8192  # 最大生成token数
+    stream: bool = False  # 是否使用流式输出
+    tools: list = []  # 工具列表（预留）
 
 
+# 自定义流式输出器
 class CustomStreamer(TextStreamer):
+    """
+    自定义TextStreamer，将生成的文本放入队列
+    用于支持流式API响应
+    """
     def __init__(self, tokenizer, queue):
+        """
+        Args:
+            tokenizer: 分词器
+            queue: 用于存储生成文本的队列
+        """
         super().__init__(tokenizer, skip_prompt=True, skip_special_tokens=True)
         self.queue = queue
         self.tokenizer = tokenizer
 
     def on_finalized_text(self, text: str, stream_end: bool = False):
+        """
+        当文本生成完成时调用
+
+        Args:
+            text: 生成的文本
+            stream_end: 是否是流的结束
+        """
         self.queue.put(text)
         if stream_end:
-            self.queue.put(None)
+            self.queue.put(None)  # 发送结束信号
 
 
 def generate_stream_response(messages, temperature, top_p, max_tokens):

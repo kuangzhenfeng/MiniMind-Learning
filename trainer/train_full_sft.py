@@ -1,3 +1,6 @@
+# MiniMind监督微调（SFT）脚本
+# 使用指令微调数据对模型进行微调，使其学会按照指令进行对话
+
 import os
 import sys
 
@@ -22,11 +25,26 @@ warnings.filterwarnings('ignore')
 
 
 def Logger(content):
+    """
+    分布式训练日志输出函数
+    只在主进程输出日志
+    """
     if not ddp or dist.get_rank() == 0:
         print(content)
 
 
 def get_lr(current_step, total_steps, lr):
+    """
+    余弦退火学习率调度
+
+    Args:
+        current_step: 当前训练步数
+        total_steps: 总训练步数
+        lr: 初始学习率
+
+    Returns:
+        当前步的学习率
+    """
     return lr / 10 + 0.5 * lr * (1 + math.cos(math.pi * current_step / total_steps))
 
 
